@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const qrcode = require('qrcode');
 const pino = require('pino');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 
 const PORT = process.env.PORT || 8086;
 const SESSION_FILE = path.join(__dirname, 'studio_session.json');
@@ -223,8 +223,16 @@ async function startWhatsApp() {
   connectionStatus = 'connecting';
   const authDir = path.join(__dirname, 'auth_info_baileys');
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  let version;
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    version = latest.version;
+  } catch {
+    // usa versao padrao do Baileys se offline
+  }
 
   sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: state,
     printQRInTerminal: false,
     logger: pino({ level: 'silent' }),
