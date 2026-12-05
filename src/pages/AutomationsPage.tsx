@@ -8,6 +8,7 @@ import {
   saveWhatsAppTemplate,
   sendWhatsAppSmart,
   setLocalWhatsAppUrl,
+  syncSessionToLocalWhatsApp,
 } from '../services/repository';
 
 export default function AutomationsPage() {
@@ -22,13 +23,24 @@ export default function AutomationsPage() {
     qrImage?: string | null;
     user?: { id?: string } | null;
     sentCount?: number;
+    sessionConfigured?: boolean;
+    studioName?: string | null;
+    pendingQueueCount?: number;
   }>({ status: 'checking' });
   const [dispatchNotice, setDispatchNotice] = useState<string | null>(null);
 
   const checkGateway = useCallback(async () => {
     const st = await fetchLocalWhatsAppStatus();
+    if (st.status !== 'offline' && workspace && (!st.sessionConfigured || st.studioName !== workspace.studio.business_name)) {
+      const ok = await syncSessionToLocalWhatsApp(workspace);
+      if (ok) {
+        const refreshed = await fetchLocalWhatsAppStatus();
+        setWaState(refreshed);
+        return;
+      }
+    }
     setWaState(st);
-  }, []);
+  }, [workspace]);
 
   useEffect(() => {
     void checkGateway();
@@ -113,10 +125,12 @@ export default function AutomationsPage() {
                 Status:{' '}
                 {waState.status === 'connected' ? (
                   <strong className="text-emerald-700">
-                    Conectado ({waState.user?.id ?? 'Ativo'}) · {waState.sentCount ?? 0} disparos na sessão
+                    Conectado ({waState.user?.id ?? 'Ativo'}) · Monitorando {waState.studioName ?? workspace.studio.business_name} · {waState.sentCount ?? 0} enviados
                   </strong>
                 ) : waState.status === 'qr_ready' ? (
-                  <strong className="text-amber-700">Aguardando leitura do QR Code abaixo</strong>
+                  <strong className="text-amber-700">
+                    Aguardando leitura do QR Code abaixo{waState.pendingQueueCount ? ` (${waState.pendingQueueCount} agendamento(s) na fila)` : ''}
+                  </strong>
                 ) : (
                   <strong className="text-zinc-700">
                     Offline (usando disparo 1-clique wa.me · rode Iniciar-WhatsApp-MyRose.cmd para automático)

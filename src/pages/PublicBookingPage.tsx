@@ -149,6 +149,16 @@ export default function PublicBookingPage() {
             <p className="mt-1">Chave Pix: <span className="font-mono font-semibold">{studio.pix_key}</span></p>
           </div>
         )}
+        {studio.whatsapp && (
+          <a
+            href={`https://wa.me/${studio.whatsapp.replace(/\D/g, '').startsWith('55') ? studio.whatsapp.replace(/\D/g, '') : `55${studio.whatsapp.replace(/\D/g, '')}`}?text=${encodeURIComponent(`Oi! Acabei de agendar no ${studio.business_name} para ${confirmed.date.split('-').reverse().join('/')} às ${confirmed.start}.`)}`}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-4 block w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
+          >
+            Enviar confirmação no WhatsApp do Estúdio
+          </a>
+        )}
         <button
           type="button"
           onClick={() => {

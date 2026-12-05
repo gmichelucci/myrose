@@ -1157,6 +1157,9 @@ export async function fetchLocalWhatsAppStatus(): Promise<{
   qrImage?: string | null;
   user?: { id?: string } | null;
   sentCount?: number;
+  sessionConfigured?: boolean;
+  studioName?: string | null;
+  pendingQueueCount?: number;
   recentLogs?: Array<{ id: string; number: string; preview: string; sentAt: string }>;
 }> {
   const controller = new AbortController();
@@ -1167,6 +1170,48 @@ export async function fetchLocalWhatsAppStatus(): Promise<{
     return await res.json();
   } catch {
     return { status: 'offline' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function syncSessionToLocalWhatsApp(ws: StudioWorkspace): Promise<boolean> {
+  if (!isSupabaseConfigured || !supabase) return false;
+  const { data } = await supabase.auth.getSession();
+  const session = data.session;
+  if (!session?.access_token) return false;
+
+  const confirmTpl =
+    ws.templates.find((t) => t.type === 'confirmacao_online')?.message ??
+    ws.templates.find((t) => t.type === 'agendamento')?.message ??
+    null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${getLocalWhatsAppUrl()}/configure-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
+        anonKey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+        accessToken: session.access_token,
+        refreshToken: session.refresh_token,
+        studio: {
+          id: ws.studio.id,
+          business_name: ws.studio.business_name,
+          owner_name: ws.studio.owner_name,
+          address: ws.studio.address,
+          whatsapp: ws.studio.whatsapp,
+          booking_slug: ws.studio.booking_slug,
+        },
+        confirmTemplate: confirmTpl,
+      }),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
   } finally {
     clearTimeout(timer);
   }

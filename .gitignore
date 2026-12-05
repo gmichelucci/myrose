@@ -21,6 +21,8 @@ Iniciar-WhatsApp-MyRose.cmd
 public/hellrose-logo.jpeg
 whatsapp_service/node_modules/
 whatsapp_service/auth_info_baileys/
+whatsapp_service/studio_session.json
+whatsapp_service/sent_bookings.json
 builds/
 graphify-out/
 
