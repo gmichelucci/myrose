@@ -5,7 +5,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 
 export default function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
-  const { signIn, signUpStudio, isDemoMode, error: authError } = useAuth();
+  const { signIn, signUpStudio, verifySignUpCode, resendSignUpCode, isDemoMode, error: authError } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const planoParam = searchParams.get('plano');
@@ -25,6 +25,8 @@ export default function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
   const [showPass, setShowPass] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [acceptedTerms, setAcceptedTerms] = useState(true);
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
+  const [otpCode, setOtpCode] = useState('');
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -45,11 +47,47 @@ export default function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
         if (!acceptedTerms) {
           throw new Error('Confirme que concorda com os termos de uso e política de privacidade.');
         }
-        await signUpStudio({ ownerName, businessName, email, password, whatsapp });
-        navigate(afterAuthPath);
+        const res = await signUpStudio({ ownerName, businessName, email, password, whatsapp });
+        if (res.needsEmailVerification) {
+          setPendingVerifyEmail(email.trim().toLowerCase());
+          setNotice('Enviamos um código de verificação para o seu e-mail. Confira também a pasta de Spam.');
+        } else {
+          navigate(afterAuthPath);
+        }
       }
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : 'Não foi possível concluir.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pendingVerifyEmail) return;
+    setErr(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await verifySignUpCode(pendingVerifyEmail, otpCode);
+      navigate(afterAuthPath);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Código inválido ou expirado.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (!pendingVerifyEmail) return;
+    setErr(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await resendSignUpCode(pendingVerifyEmail);
+      setNotice('Novo código reenviado para o seu e-mail!');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Não foi possível reenviar agora.');
     } finally {
       setBusy(false);
     }
@@ -145,6 +183,65 @@ export default function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
           </>
         )}
 
+        {pendingVerifyEmail ? (
+          <form onSubmit={handleVerifyOtp} className="mt-5 space-y-4">
+            <div className="rounded-xl border border-red-200 bg-red-50/50 p-3.5 text-center text-xs text-zinc-700">
+              <p className="font-bold text-zinc-950">Confirme seu e-mail para ativar o estúdio</p>
+              <p className="mt-1">
+                Código enviado para <strong className="font-mono text-red-800">{pendingVerifyEmail}</strong>
+              </p>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-zinc-700">Código de 6 dígitos</label>
+              <input
+                required
+                inputMode="numeric"
+                maxLength={8}
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="000000"
+                className="mt-1 w-full rounded-xl border border-zinc-200 px-3.5 py-3 text-center font-mono text-xl font-bold tracking-[0.35em] outline-none focus:border-red-700"
+              />
+            </div>
+
+            {(err || authError) && (
+              <p className="rounded-xl bg-red-50 p-3 text-xs text-red-700">{err ?? authError}</p>
+            )}
+            {notice && <p className="rounded-xl bg-emerald-50 p-3 text-xs text-emerald-700">{notice}</p>}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-xl bg-gradient-to-r from-red-700 to-red-900 py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60"
+            >
+              {busy ? 'Validando...' : 'Confirmar código e entrar'}
+            </button>
+
+            <div className="flex items-center justify-between text-xs">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleResendOtp()}
+                className="font-semibold text-red-700 hover:underline"
+              >
+                Reenviar código
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingVerifyEmail(null);
+                  setOtpCode('');
+                  setErr(null);
+                  setNotice(null);
+                }}
+                className="font-medium text-zinc-500 hover:text-zinc-800 hover:underline"
+              >
+                Corrigir e-mail
+              </button>
+            </div>
+          </form>
+        ) : (
         <form onSubmit={handleSubmit} className="mt-5 space-y-3.5">
           {mode === 'signup' && (
             <>
@@ -268,6 +365,7 @@ export default function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
             Testar Estúdio Demo (1 clique)
           </button>
         </form>
+        )}
 
         <p className="mt-5 text-center text-xs text-zinc-600">
           {mode === 'login' ? (

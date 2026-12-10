@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { getPublicFunctionUrl, isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { loadStudioWorkspace, type StudioWorkspace } from '../services/repository';
 
 interface AuthContextValue {
@@ -16,7 +16,9 @@ interface AuthContextValue {
     email: string;
     password: string;
     whatsapp?: string;
-  }) => Promise<void>;
+  }) => Promise<{ needsEmailVerification: boolean }>;
+  verifySignUpCode: (email: string, code: string) => Promise<void>;
+  resendSignUpCode: (email: string) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -156,30 +158,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     email: string;
     password: string;
     whatsapp?: string;
-  }) => {
+  }): Promise<{ needsEmailVerification: boolean }> => {
     if (!isSupabaseConfigured || !supabase) {
       localStorage.setItem(DEMO_AUTH_KEY, '1');
       await resolveCurrentSession();
-      return;
+      return { needsEmailVerification: false };
     }
 
-    const res = await fetch(getPublicFunctionUrl('signup'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    const payload = (await res.json().catch(() => ({}))) as { error?: string };
-    if (!res.ok) {
-      throw new Error(payload.error ?? 'Não foi possível criar sua conta.');
-    }
-
-    const { error: signInErr } = await supabase.auth.signInWithPassword({
-      email: input.email,
+    const cleanEmail = input.email.trim().toLowerCase();
+    const { data, error: signUpErr } = await supabase.auth.signUp({
+      email: cleanEmail,
       password: input.password,
+      options: {
+        emailRedirectTo: `${window.location.origin}/login`,
+        data: {
+          app: 'myrose',
+          owner_name: input.ownerName.trim(),
+          business_name: input.businessName.trim(),
+          whatsapp: input.whatsapp?.replace(/\D/g, '') ?? '',
+        },
+      },
     });
-    if (signInErr) throw new Error(signInErr.message);
+    if (signUpErr) throw new Error(signUpErr.message);
 
+    // Supabase retorna identities vazio quando o e-mail já existe sem erro explícito
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new Error('Este e-mail já possui conta cadastrada. Faça login ou use "Esqueci minha senha".');
+    }
+
+    if (data.session) {
+      await resolveCurrentSession();
+      return { needsEmailVerification: false };
+    }
+    return { needsEmailVerification: true };
+  };
+
+  const verifySignUpCode = async (email: string, code: string) => {
+    if (!supabase) return;
+    const cleanCode = code.replace(/\s+/g, '').trim();
+    if (cleanCode.length < 6) {
+      throw new Error('Digite o código de verificação enviado para o seu e-mail.');
+    }
+    const { error: verifyErr } = await supabase.auth.verifyOtp({
+      email: email.trim().toLowerCase(),
+      token: cleanCode,
+      type: 'signup',
+    });
+    if (verifyErr) throw new Error(verifyErr.message);
     await resolveCurrentSession();
+  };
+
+  const resendSignUpCode = async (email: string) => {
+    if (!supabase) return;
+    const { error: resendErr } = await supabase.auth.resend({
+      type: 'signup',
+      email: email.trim().toLowerCase(),
+      options: { emailRedirectTo: `${window.location.origin}/login` },
+    });
+    if (resendErr) throw new Error(resendErr.message);
   };
 
   const signOut = async () => {
@@ -205,6 +241,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         refreshWorkspace,
         signIn,
         signUpStudio,
+        verifySignUpCode,
+        resendSignUpCode,
         signOut,
       }}
     >
