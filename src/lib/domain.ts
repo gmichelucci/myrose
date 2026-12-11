@@ -1,5 +1,6 @@
 import {
   type Appointment,
+  type BlockedPeriod,
   type Expense,
   PLANS,
   type PlanId,
@@ -57,13 +58,19 @@ export interface SlotComputationInput {
   minAdvanceHours: number;
   workingHours: WorkingHour[];
   blockedDates: string[];
+  blockedPeriods?: BlockedPeriod[];
   appointments: Array<Pick<Appointment, 'id' | 'appointment_date' | 'start_time' | 'end_time' | 'status' | 'collaborator_id'>>;
   collaboratorId?: string | null;
   now?: Date;
 }
 
 export function computeAvailableSlots(input: SlotComputationInput): Array<{ start: string; end: string }> {
-  if (input.durationMinutes <= 0 || input.blockedDates.includes(input.date)) {
+  const dayBlocks = (input.blockedPeriods ?? []).filter((b) => b.blocked_date === input.date);
+  if (
+    input.durationMinutes <= 0 ||
+    input.blockedDates.includes(input.date) ||
+    dayBlocks.some((b) => !b.start_time || !b.end_time)
+  ) {
     return [];
   }
 
@@ -91,6 +98,11 @@ export function computeAvailableSlots(input: SlotComputationInput): Array<{ star
 
     const hitsBreak = breakStart !== null && breakEnd !== null && t < breakEnd && t + input.durationMinutes > breakStart;
     if (hitsBreak) continue;
+
+    const hitsBlockedHour = dayBlocks.some(
+      (b) => b.start_time && b.end_time && t < toMinutes(b.end_time) && t + input.durationMinutes > toMinutes(b.start_time)
+    );
+    if (hitsBlockedHour) continue;
 
     if (
       hasTimeConflict(input.appointments, {

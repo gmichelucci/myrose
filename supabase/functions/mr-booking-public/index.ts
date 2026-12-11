@@ -55,7 +55,7 @@ Deno.serve(async (req) => {
       const [{ data: services }, { data: subservices }, { data: blockedDays }] = await Promise.all([
         db.from('mr_services').select('id, name, sort_order').eq('studio_id', studio.id).eq('active', true).order('sort_order'),
         db.from('mr_subservices').select('id, service_id, name, details, price_cents, promo_price_cents, duration_minutes').eq('studio_id', studio.id).eq('active', true).order('sort_order'),
-        db.from('mr_blocked_days').select('blocked_date, reason').eq('studio_id', studio.id).gte('blocked_date', new Date().toISOString().slice(0, 10)),
+        db.from('mr_blocked_days').select('id, blocked_date, start_time, end_time, reason').eq('studio_id', studio.id).gte('blocked_date', new Date().toISOString().slice(0, 10)),
       ]);
 
       return json({ studio, services: services ?? [], subservices: subservices ?? [], blockedDays: blockedDays ?? [] });
@@ -77,13 +77,15 @@ Deno.serve(async (req) => {
       if (studioErr) return json({ error: studioErr.message }, 500);
       if (!studio) return json({ error: 'Estúdio não encontrado' }, 404);
 
-      const { data: blocked } = await db
+      const { data: blocks } = await db
         .from('mr_blocked_days')
-        .select('id')
+        .select('id, start_time, end_time, reason')
         .eq('studio_id', studio.id)
-        .eq('blocked_date', dateStr)
-        .maybeSingle();
-      if (blocked) return json({ slots: [], reason: 'Dia bloqueado pelo estúdio' });
+        .eq('blocked_date', dateStr);
+      const dayBlocks = blocks ?? [];
+      if (dayBlocks.some((b) => !b.start_time || !b.end_time)) {
+        return json({ slots: [], reason: 'Dia bloqueado pelo estúdio' });
+      }
 
       const dow = new Date(`${dateStr}T12:00:00Z`).getUTCDay();
       const { data: hours } = await db
@@ -112,7 +114,10 @@ Deno.serve(async (req) => {
         const tEnd = t + duration;
         const hitsBreak = breakStart !== null && breakEnd !== null && t < breakEnd && tEnd > breakStart;
         const hitsBusy = (busy ?? []).some((b) => t < toMinutes(b.end_time) && tEnd > toMinutes(b.start_time));
-        if (!hitsBreak && !hitsBusy) {
+        const hitsBlockedHour = dayBlocks.some(
+          (b) => b.start_time && b.end_time && t < toMinutes(b.end_time) && tEnd > toMinutes(b.start_time)
+        );
+        if (!hitsBreak && !hitsBusy && !hitsBlockedHour) {
           slots.push({ start: toHHMM(t), end: toHHMM(tEnd) });
         }
       }
@@ -148,7 +153,19 @@ Deno.serve(async (req) => {
       const duration = chosen.reduce((acc, s) => acc + s.duration_minutes, 0);
       const totalCents = chosen.reduce((acc, s) => acc + (s.promo_price_cents ?? s.price_cents), 0);
       const startMin = toMinutes(startTime);
-      const endTime = toHHMM(startMin + duration);
+      const endMin = startMin + duration;
+      const endTime = toHHMM(endMin);
+
+      const { data: dayBlocks } = await db
+        .from('mr_blocked_days')
+        .select('id, start_time, end_time')
+        .eq('studio_id', studio.id)
+        .eq('blocked_date', dateStr);
+      const isBlocked = (dayBlocks ?? []).some((b) => {
+        if (!b.start_time || !b.end_time) return true;
+        return startMin < toMinutes(b.end_time) && endMin > toMinutes(b.start_time);
+      });
+      if (isBlocked) return json({ error: 'Horário bloqueado pelo estúdio' }, 409);
 
       const { data: conflict } = await db
         .from('mr_appointments')

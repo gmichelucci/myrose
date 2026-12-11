@@ -68,6 +68,37 @@ describe('MyRose domain rules', () => {
     expect(slots).toEqual([]);
   });
 
+  it('bloqueia apenas a faixa de horas especificada preservando os demais horários do dia', () => {
+    const slots = computeAvailableSlots({
+      date: '2026-11-18',
+      durationMinutes: 60,
+      slotIntervalMinutes: 30,
+      minAdvanceHours: 0,
+      workingHours: weekdayHours,
+      blockedDates: [],
+      blockedPeriods: [
+        {
+          id: 'blk-1',
+          blocked_date: '2026-11-18',
+          start_time: '14:00',
+          end_time: '16:00',
+          reason: 'Consulta médica',
+        },
+      ],
+      appointments: [],
+      now: new Date('2026-11-17T10:00:00'),
+    });
+
+    const starts = slots.map((s) => s.start);
+    expect(starts).toContain('09:00');
+    expect(starts).toContain('13:00'); // termina exatamente às 14:00
+    expect(starts).not.toContain('13:30'); // invade 14:00–16:00
+    expect(starts).not.toContain('14:00');
+    expect(starts).not.toContain('15:00');
+    expect(starts).not.toContain('15:30');
+    expect(starts).toContain('16:00'); // volta a liberar após 16:00
+  });
+
   it('mantém limites e coerência entre plano gratuito e planos pagos', () => {
     const free = PLANS.find((p) => p.id === 'gratuito')!;
     const pro = PLANS.find((p) => p.id === 'profissional')!;

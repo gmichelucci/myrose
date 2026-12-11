@@ -4,6 +4,7 @@ import {
   type AnamnesisRecord,
   type Appointment,
   type AppointmentStatus,
+  type BlockedPeriod,
   type Client,
   type Collaborator,
   type Expense,
@@ -35,6 +36,7 @@ export interface StudioWorkspace {
   subservices: Subservice[];
   workingHours: WorkingHour[];
   blockedDates: string[];
+  blockedPeriods: BlockedPeriod[];
   appointments: Appointment[];
   mappings: LashMapping[];
   expenses: Expense[];
@@ -150,6 +152,7 @@ function buildSeedState(): StudioWorkspace {
     ],
     workingHours: defaultHours,
     blockedDates: [],
+    blockedPeriods: [],
     appointments: [
       {
         id: 'apt-1',
@@ -249,7 +252,19 @@ function buildSeedState(): StudioWorkspace {
 function readLocalState(): StudioWorkspace {
   try {
     const raw = localStorage.getItem(LOCAL_STORE_KEY);
-    if (raw) return JSON.parse(raw) as StudioWorkspace;
+    if (raw) {
+      const parsed = JSON.parse(raw) as StudioWorkspace;
+      if (!Array.isArray(parsed.blockedPeriods)) {
+        parsed.blockedPeriods = (parsed.blockedDates ?? []).map((blocked_date) => ({
+          id: `full-${blocked_date}`,
+          blocked_date,
+          start_time: null,
+          end_time: null,
+          reason: 'Folga / Bloqueio manual',
+        }));
+      }
+      return parsed;
+    }
   } catch {
     // ignora storage corrompido e recria seed
   }
@@ -296,7 +311,12 @@ export async function loadStudioWorkspace(studioId: string): Promise<StudioWorks
     supabase.from('mr_services').select('*').eq('studio_id', studioId).eq('active', true).order('sort_order'),
     supabase.from('mr_subservices').select('*').eq('studio_id', studioId).eq('active', true).order('sort_order'),
     supabase.from('mr_working_hours').select('*').eq('studio_id', studioId).order('day_of_week'),
-    supabase.from('mr_blocked_days').select('blocked_date').eq('studio_id', studioId),
+    supabase
+      .from('mr_blocked_days')
+      .select('id, blocked_date, start_time, end_time, reason')
+      .eq('studio_id', studioId)
+      .order('blocked_date')
+      .order('start_time', { nullsFirst: true }),
     supabase.from('mr_appointments').select('*, items:mr_appointment_items(*)').eq('studio_id', studioId).order('appointment_date', { ascending: false }),
     supabase.from('mr_lash_mappings').select('*').eq('studio_id', studioId).order('created_at', { ascending: false }),
     supabase.from('mr_expenses').select('*').eq('studio_id', studioId).order('expense_date', { ascending: false }),
@@ -331,13 +351,22 @@ export async function loadStudioWorkspace(studioId: string): Promise<StudioWorks
     message: templateMap.get(d.type) ?? d.message,
   }));
 
+  const blockedPeriods: BlockedPeriod[] = (blocked ?? []).map((b) => ({
+    id: String(b.id),
+    blocked_date: String(b.blocked_date),
+    start_time: b.start_time ? String(b.start_time).slice(0, 5) : null,
+    end_time: b.end_time ? String(b.end_time).slice(0, 5) : null,
+    reason: b.reason ? String(b.reason) : null,
+  }));
+
   return {
     studio: studio as Studio,
     clients: (clients ?? []) as Client[],
     services: (services ?? []) as ServiceCategory[],
     subservices: (subservices ?? []) as Subservice[],
     workingHours: (workingHours ?? []) as WorkingHour[],
-    blockedDates: (blocked ?? []).map((b) => String(b.blocked_date)),
+    blockedDates: blockedPeriods.filter((b) => !b.start_time && !b.end_time).map((b) => b.blocked_date),
+    blockedPeriods,
     appointments: (appointments ?? []) as Appointment[],
     mappings: resolvedMappings,
     expenses: (expenses ?? []) as Expense[],
@@ -838,7 +867,13 @@ export async function fetchPublicStudioProfile(codigo: string) {
       studio: Studio;
       services: ServiceCategory[];
       subservices: Subservice[];
-      blockedDays: Array<{ blocked_date: string }>;
+      blockedDays: Array<{
+        id?: string;
+        blocked_date: string;
+        start_time?: string | null;
+        end_time?: string | null;
+        reason?: string | null;
+      }>;
     };
   }
 
@@ -850,7 +885,7 @@ export async function fetchPublicStudioProfile(codigo: string) {
     studio: local.studio,
     services: local.services,
     subservices: local.subservices,
-    blockedDays: local.blockedDates.map((blocked_date) => ({ blocked_date })),
+    blockedDays: local.blockedPeriods,
   };
 }
 
@@ -872,6 +907,7 @@ export async function fetchPublicAvailableSlots(codigo: string, date: string, du
     minAdvanceHours: local.studio.min_advance_hours,
     workingHours: local.workingHours,
     blockedDates: local.blockedDates,
+    blockedPeriods: local.blockedPeriods,
     appointments: local.appointments,
   });
 }
@@ -1098,26 +1134,88 @@ export async function importClientsCsv(
 
 // ---------- Expediente & Dias Bloqueados ----------
 
-export async function toggleBlockedDate(ws: StudioWorkspace, dateStr: string): Promise<void> {
-  const isBlocked = ws.blockedDates.includes(dateStr);
-  if (isSupabaseConfigured && supabase) {
-    if (isBlocked) {
-      const { error } = await supabase
-        .from('mr_blocked_days')
-        .delete()
-        .eq('studio_id', ws.studio.id)
-        .eq('blocked_date', dateStr);
-      if (error) throw new Error(error.message);
-    } else {
-      const { error } = await supabase
-        .from('mr_blocked_days')
-        .insert({ studio_id: ws.studio.id, blocked_date: dateStr, reason: 'Folga / Bloqueio manual' });
-      if (error) throw new Error(error.message);
+export async function addBlockedPeriod(
+  ws: StudioWorkspace,
+  input: {
+    blocked_date: string;
+    start_time?: string | null;
+    end_time?: string | null;
+    reason?: string | null;
+  }
+): Promise<BlockedPeriod> {
+  const isPartial = Boolean(input.start_time || input.end_time);
+  const startTime = isPartial ? String(input.start_time ?? '').slice(0, 5) : null;
+  const endTime = isPartial ? String(input.end_time ?? '').slice(0, 5) : null;
+
+  if (isPartial) {
+    if (!startTime || !endTime || toMinutes(endTime) <= toMinutes(startTime)) {
+      throw new Error('O horário final do bloqueio precisa ser maior que o horário inicial.');
     }
+  } else if (ws.blockedPeriods.some((b) => b.blocked_date === input.blocked_date && !b.start_time && !b.end_time)) {
+    throw new Error('Este dia já está bloqueado por inteiro.');
+  }
+
+  const reason = input.reason?.trim() || (isPartial ? 'Horário bloqueado' : 'Folga / Bloqueio manual');
+
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase
+      .from('mr_blocked_days')
+      .insert({
+        studio_id: ws.studio.id,
+        blocked_date: input.blocked_date,
+        start_time: startTime,
+        end_time: endTime,
+        reason,
+      })
+      .select('id, blocked_date, start_time, end_time, reason')
+      .single();
+    if (error) throw new Error(error.message);
+    return {
+      id: String(data.id),
+      blocked_date: String(data.blocked_date),
+      start_time: data.start_time ? String(data.start_time).slice(0, 5) : null,
+      end_time: data.end_time ? String(data.end_time).slice(0, 5) : null,
+      reason: data.reason ? String(data.reason) : null,
+    };
+  }
+
+  const created: BlockedPeriod = {
+    id: uid(),
+    blocked_date: input.blocked_date,
+    start_time: startTime,
+    end_time: endTime,
+    reason,
+  };
+  const nextPeriods = [...ws.blockedPeriods, created];
+  const nextDates = nextPeriods.filter((b) => !b.start_time && !b.end_time).map((b) => b.blocked_date);
+  writeLocalState({ ...ws, blockedPeriods: nextPeriods, blockedDates: nextDates });
+  return created;
+}
+
+export async function removeBlockedPeriod(ws: StudioWorkspace, blockId: string): Promise<void> {
+  if (isSupabaseConfigured && supabase) {
+    const { error } = await supabase
+      .from('mr_blocked_days')
+      .delete()
+      .eq('studio_id', ws.studio.id)
+      .eq('id', blockId);
+    if (error) throw new Error(error.message);
     return;
   }
-  const next = isBlocked ? ws.blockedDates.filter((d) => d !== dateStr) : [...ws.blockedDates, dateStr];
-  writeLocalState({ ...ws, blockedDates: next });
+  const nextPeriods = ws.blockedPeriods.filter((b) => b.id !== blockId);
+  const nextDates = nextPeriods.filter((b) => !b.start_time && !b.end_time).map((b) => b.blocked_date);
+  writeLocalState({ ...ws, blockedPeriods: nextPeriods, blockedDates: nextDates });
+}
+
+export async function toggleBlockedDate(ws: StudioWorkspace, dateStr: string): Promise<void> {
+  const existingFullDay = ws.blockedPeriods.find(
+    (b) => b.blocked_date === dateStr && !b.start_time && !b.end_time
+  );
+  if (existingFullDay) {
+    await removeBlockedPeriod(ws, existingFullDay.id);
+    return;
+  }
+  await addBlockedPeriod(ws, { blocked_date: dateStr });
 }
 
 export async function saveWorkingHours(ws: StudioWorkspace, hours: WorkingHour[]): Promise<void> {

@@ -1,5 +1,6 @@
 import { useMemo, useState, type DragEvent, type FormEvent } from 'react';
 import {
+  ArrowLeft,
   Calendar as CalendarIcon,
   CalendarOff,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   MessageCircle,
   Plus,
   Sparkles,
+  Trash2,
   UserPlus,
   X,
   XCircle,
@@ -24,17 +26,20 @@ import {
   toMinutes,
 } from '../lib/domain';
 import {
+  addBlockedPeriod,
   createAppointment,
   createClient,
+  removeBlockedPeriod,
   rescheduleAppointment,
   sendWhatsAppSmart,
-  toggleBlockedDate,
   updateAppointmentStatus,
 } from '../services/repository';
-import type { Appointment, AppointmentStatus } from '../types/domain';
+import type { Appointment, AppointmentStatus, BlockedPeriod, Client } from '../types/domain';
 
 type CalendarView = 'dia' | 'semana' | 'mes';
 type MetricsPeriod = 'hoje' | '7' | '30' | 'mes' | 'todo';
+type AgendaModalMode = 'appointment' | 'block' | 'new_client';
+type BlockScope = 'full_day' | 'hours';
 
 const WEEKDAYS_SHORT = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const WEEKDAYS_FULL = [
@@ -113,10 +118,13 @@ export default function AgendaPage() {
   const [freeSlotsModalOpen, setFreeSlotsModalOpen] = useState(false);
   const [selectedAppt, setSelectedAppt] = useState<Appointment | null>(null);
 
-  // New Appointment Form State
-  const [inlineNewClient, setInlineNewClient] = useState(false);
+  // New Appointment / Block / New Client Modal State
+  const [modalMode, setModalMode] = useState<AgendaModalMode>('appointment');
   const [newClientName, setNewClientName] = useState('');
   const [newClientWhatsapp, setNewClientWhatsapp] = useState('');
+  const [newClientBirthDate, setNewClientBirthDate] = useState('');
+  const [recentlyCreatedClient, setRecentlyCreatedClient] = useState<Client | null>(null);
+  const [modalNotice, setModalNotice] = useState<string | null>(null);
   const [clientId, setClientId] = useState('');
   const [subserviceId, setSubserviceId] = useState('');
   const [colabId, setColabId] = useState('');
@@ -129,8 +137,14 @@ export default function AgendaPage() {
   const [editDate, setEditDate] = useState('');
   const [editTime, setEditTime] = useState('');
 
-  // Block modal state
+  // Block form state (compartilhado entre o modal Bloquear Agenda e a aba Bloqueio)
   const [blockDateInput, setBlockDateInput] = useState(() => toISODate(new Date()));
+  const [blockScope, setBlockScope] = useState<BlockScope>('full_day');
+  const [blockStartTime, setBlockStartTime] = useState('10:00');
+  const [blockEndTime, setBlockEndTime] = useState('12:00');
+  const [blockReason, setBlockReason] = useState('');
+  const [blockErr, setBlockErr] = useState<string | null>(null);
+  const [savingBlock, setSavingBlock] = useState(false);
 
   if (!workspace) return null;
 
@@ -223,13 +237,50 @@ export default function AgendaPage() {
     return map;
   }, [scopedAppointments]);
 
-  const openNewAppointmentModal = (dateISO?: string, startHHMM?: string) => {
+  const blockedByDate = useMemo(() => {
+    const map = new Map<string, BlockedPeriod[]>();
+    for (const b of workspace.blockedPeriods) {
+      const list = map.get(b.blocked_date) ?? [];
+      list.push(b);
+      map.set(b.blocked_date, list);
+    }
+    return map;
+  }, [workspace.blockedPeriods]);
+
+  const openBlockModal = (dateISO?: string, startHHMM?: string) => {
+    setBlockErr(null);
+    setBlockDateInput(dateISO ?? selectedISO);
+    if (startHHMM) {
+      const endMin = Math.min(23 * 60 + 30, toMinutes(startHHMM) + 60);
+      setBlockScope('hours');
+      setBlockStartTime(startHHMM);
+      setBlockEndTime(toHHMM(endMin));
+    } else {
+      setBlockScope('full_day');
+      setBlockStartTime('10:00');
+      setBlockEndTime('12:00');
+    }
+    setBlockReason('');
+    setBlockModalOpen(true);
+  };
+
+  const openNewAppointmentModal = (dateISO?: string, startHHMM?: string, defaultBlockHours = false) => {
+    const targetDate = dateISO ?? selectedISO;
+    const targetStart = startHHMM ?? '10:00';
+    const targetEnd = toHHMM(Math.min(23 * 60 + 30, toMinutes(targetStart) + 60));
     setErr(null);
-    setFormDate(dateISO ?? selectedISO);
-    setFormStartTime(startHHMM ?? '10:00');
+    setBlockErr(null);
+    setModalNotice(null);
+    setModalMode('appointment');
+    setFormDate(targetDate);
+    setFormStartTime(targetStart);
     setColabId(filterColab || '');
     setFormNotes('');
-    setInlineNewClient(workspace.clients.length === 0);
+    setBlockDateInput(targetDate);
+    setBlockScope(defaultBlockHours ? 'hours' : 'full_day');
+    setBlockStartTime(targetStart);
+    setBlockEndTime(targetEnd);
+    setBlockReason('');
     setNewModalOpen(true);
   };
 
@@ -262,18 +313,11 @@ export default function AgendaPage() {
 
     setSaving(true);
     try {
-      let targetClient = workspace.clients.find((c) => c.id === clientId);
-      if (inlineNewClient) {
-        if (newClientName.trim().length < 2 || newClientWhatsapp.replace(/\D/g, '').length < 10) {
-          throw new Error('Informe o nome e o WhatsApp com DDD da nova cliente.');
-        }
-        targetClient = await createClient(workspace, {
-          name: newClientName.trim(),
-          whatsapp: newClientWhatsapp.replace(/\D/g, ''),
-        });
-      }
+      const targetClient =
+        workspace.clients.find((c) => c.id === clientId) ??
+        (recentlyCreatedClient && recentlyCreatedClient.id === clientId ? recentlyCreatedClient : undefined);
       if (!targetClient) {
-        throw new Error('Selecione uma cliente ou clique em "+ Nova Cliente".');
+        throw new Error('Selecione uma cliente ou clique em "+ Cadastrar Nova Cliente".');
       }
 
       await createAppointment(workspace, {
@@ -288,15 +332,92 @@ export default function AgendaPage() {
       });
 
       setNewModalOpen(false);
-      setNewClientName('');
-      setNewClientWhatsapp('');
       setFormNotes('');
+      setModalNotice(null);
       await refreshWorkspace();
       setNotice(`Agendamento de ${targetClient.name} criado em ${formatBR(formDate)} às ${formStartTime}!`);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : 'Erro ao criar agendamento');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleCreateNewClientOnly = async (e: FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    if (newClientName.trim().length < 2 || newClientWhatsapp.replace(/\D/g, '').length < 10) {
+      setErr('Informe o nome completo e o WhatsApp com DDD da nova cliente.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const created = await createClient(workspace, {
+        name: newClientName.trim(),
+        whatsapp: newClientWhatsapp.replace(/\D/g, ''),
+        birth_date: newClientBirthDate || null,
+      });
+      setRecentlyCreatedClient(created);
+      setClientId(created.id);
+      setNewClientName('');
+      setNewClientWhatsapp('');
+      setNewClientBirthDate('');
+      await refreshWorkspace();
+      setModalNotice(`Cliente "${created.name}" cadastrada e selecionada!`);
+      setModalMode('appointment');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Erro ao cadastrar cliente');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddBlock = async (e: FormEvent, closeNewModal = false) => {
+    e.preventDefault();
+    setBlockErr(null);
+    if (!blockDateInput) {
+      setBlockErr('Selecione a data do bloqueio.');
+      return;
+    }
+    if (blockScope === 'hours' && toMinutes(blockEndTime) <= toMinutes(blockStartTime)) {
+      setBlockErr('O horário final precisa ser maior que o horário inicial.');
+      return;
+    }
+
+    setSavingBlock(true);
+    try {
+      await addBlockedPeriod(workspace, {
+        blocked_date: blockDateInput,
+        start_time: blockScope === 'hours' ? blockStartTime : null,
+        end_time: blockScope === 'hours' ? blockEndTime : null,
+        reason: blockReason.trim() || null,
+      });
+      await refreshWorkspace();
+      setBlockReason('');
+      if (closeNewModal) {
+        setNewModalOpen(false);
+      }
+      setNotice(
+        blockScope === 'hours'
+          ? `Horário bloqueado em ${formatBR(blockDateInput)} das ${blockStartTime} às ${blockEndTime}.`
+          : `Dia ${formatBR(blockDateInput)} bloqueado por inteiro.`
+      );
+    } catch (ex) {
+      setBlockErr(ex instanceof Error ? ex.message : 'Erro ao salvar bloqueio');
+    } finally {
+      setSavingBlock(false);
+    }
+  };
+
+  const handleRemoveBlock = async (blockId: string) => {
+    setBlockErr(null);
+    try {
+      await removeBlockedPeriod(workspace, blockId);
+      await refreshWorkspace();
+      setNotice('Bloqueio removido da agenda.');
+    } catch (ex) {
+      setBlockErr(ex instanceof Error ? ex.message : 'Erro ao remover bloqueio');
     }
   };
 
@@ -337,12 +458,6 @@ export default function AgendaPage() {
     setNotice(`Agendamento de ${appt.client_name} movido para ${formatBR(targetDateISO)}!`);
   };
 
-  const handleToggleBlock = async (d: string) => {
-    if (!d) return;
-    await toggleBlockedDate(workspace, d);
-    await refreshWorkspace();
-  };
-
   const reminderTpl = workspace.templates.find((t) => t.type === 'agendamento')?.message ?? '';
 
   const handleSendWhatsApp = async (a: Appointment) => {
@@ -370,9 +485,17 @@ export default function AgendaPage() {
       minAdvanceHours: 0,
       workingHours: workspace.workingHours,
       blockedDates: workspace.blockedDates,
+      blockedPeriods: workspace.blockedPeriods,
       appointments: scopedAppointments,
     });
-  }, [selectedISO, workspace.studio, workspace.workingHours, workspace.blockedDates, scopedAppointments]);
+  }, [
+    selectedISO,
+    workspace.studio,
+    workspace.workingHours,
+    workspace.blockedDates,
+    workspace.blockedPeriods,
+    scopedAppointments,
+  ]);
 
   const freeSlotsShareText = useMemo(() => {
     const list = freeSlotsForSelectedDay.map((s) => `• ${s.start}`).join('\n');
@@ -409,7 +532,7 @@ export default function AgendaPage() {
           </button>
           <button
             type="button"
-            onClick={() => setBlockModalOpen(true)}
+            onClick={() => openBlockModal(selectedISO)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-zinc-800 shadow-2xs hover:bg-zinc-50"
           >
             <CalendarOff className="h-4 w-4 text-red-700" /> Bloquear Agenda
@@ -624,7 +747,9 @@ export default function AgendaPage() {
               {monthGrid.days.map((d) => {
                 const iso = toISODate(d);
                 const isToday = iso === todayISO;
-                const isBlocked = workspace.blockedDates.includes(iso);
+                const dayBlocks = blockedByDate.get(iso) ?? [];
+                const isFullDayBlocked = dayBlocks.some((b) => !b.start_time || !b.end_time);
+                const partialBlocks = dayBlocks.filter((b) => b.start_time && b.end_time);
                 const dayAppts = appointmentsByDate.get(iso) ?? [];
                 const isExpanded = Boolean(expandedDays[iso]);
                 const maxVisible = 3;
@@ -639,7 +764,7 @@ export default function AgendaPage() {
                     className={`flex min-h-28 cursor-pointer flex-col rounded-xl border p-2 transition hover:shadow-md ${
                       isToday
                         ? 'border-red-400 bg-red-50/30 ring-1 ring-red-500/20'
-                        : isBlocked
+                        : isFullDayBlocked
                           ? 'border-dashed border-zinc-300 bg-zinc-50/80'
                           : 'border-zinc-200/80 bg-white hover:border-red-300'
                     }`}
@@ -663,12 +788,11 @@ export default function AgendaPage() {
                     </div>
 
                     <div className="flex-1 space-y-1">
-                      {isBlocked && (
+                      {isFullDayBlocked && (
                         <div
                           onClick={(e) => {
                             e.stopPropagation();
-                            setBlockDateInput(iso);
-                            setBlockModalOpen(true);
+                            openBlockModal(iso);
                           }}
                           className="flex items-center gap-1 rounded-lg border border-dashed border-zinc-300 bg-zinc-100 px-1.5 py-1 text-[11px] font-semibold text-zinc-600 hover:bg-zinc-200"
                         >
@@ -676,6 +800,22 @@ export default function AgendaPage() {
                           <span className="truncate">Dia bloqueado</span>
                         </div>
                       )}
+
+                      {partialBlocks.map((b) => (
+                        <div
+                          key={b.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openBlockModal(iso, b.start_time ?? undefined);
+                          }}
+                          className="flex items-center gap-1 rounded-lg border border-dashed border-red-200 bg-red-50 px-1.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100"
+                        >
+                          <CalendarOff className="h-3 w-3 shrink-0 text-red-700" />
+                          <span className="truncate">
+                            {b.start_time}–{b.end_time}
+                          </span>
+                        </div>
+                      ))}
 
                       {visibleAppts.map((a) => {
                         const procName = a.items?.[0]?.subservice_name ?? 'Atendimento';
@@ -739,7 +879,9 @@ export default function AgendaPage() {
               {weekDays.map((d) => {
                 const iso = toISODate(d);
                 const isToday = iso === todayISO;
-                const isBlocked = workspace.blockedDates.includes(iso);
+                const dayBlocks = blockedByDate.get(iso) ?? [];
+                const isFullDayBlocked = dayBlocks.some((b) => !b.start_time || !b.end_time);
+                const partialBlocks = dayBlocks.filter((b) => b.start_time && b.end_time);
                 const dayAppts = appointmentsByDate.get(iso) ?? [];
 
                 return (
@@ -766,11 +908,28 @@ export default function AgendaPage() {
                     </button>
 
                     <div className="flex-1 space-y-1.5">
-                      {isBlocked && (
-                        <div className="rounded-lg border border-dashed border-zinc-300 bg-zinc-100 p-2 text-center text-xs font-semibold text-zinc-600">
+                      {isFullDayBlocked && (
+                        <button
+                          type="button"
+                          onClick={() => openBlockModal(iso)}
+                          className="w-full rounded-lg border border-dashed border-zinc-300 bg-zinc-100 p-2 text-center text-xs font-semibold text-zinc-600 hover:bg-zinc-200"
+                        >
                           Dia bloqueado
-                        </div>
+                        </button>
                       )}
+                      {partialBlocks.map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => openBlockModal(iso, b.start_time ?? undefined)}
+                          className="w-full rounded-lg border border-dashed border-red-200 bg-red-50 px-2 py-1.5 text-left text-[11px] font-semibold text-red-800 hover:bg-red-100"
+                        >
+                          <div>
+                            {b.start_time} – {b.end_time}
+                          </div>
+                          <div className="truncate font-normal opacity-80">{b.reason || 'Bloqueado'}</div>
+                        </button>
+                      ))}
                       {dayAppts.map((a) => (
                         <div
                           key={a.id}
@@ -804,80 +963,126 @@ export default function AgendaPage() {
         )}
 
         {/* VISUALIZAÇÃO 3: DIA (Grade vertical de horários 08:00 às 20:00 igual à versão antiga) */}
-        {view === 'dia' && (
-          <div className="mx-auto max-w-2xl p-4">
-            {workspace.blockedDates.includes(selectedISO) && (
-              <div className="mb-3 flex items-center justify-between rounded-xl border border-dashed border-red-300 bg-red-50/50 p-3 text-xs font-semibold text-red-800">
-                <span>Este dia está marcado como bloqueado (folga/feriado).</span>
-                <button
-                  type="button"
-                  onClick={() => void handleToggleBlock(selectedISO)}
-                  className="rounded-lg bg-white px-2.5 py-1 text-zinc-800 shadow-2xs"
-                >
-                  Desbloquear dia
-                </button>
-              </div>
-            )}
-
-            <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200">
-              {timeRows.map((hhmm) => {
-                const slotAppts = (appointmentsByDate.get(selectedISO) ?? []).filter(
-                  (a) => a.start_time.slice(0, 5) === hhmm
-                );
-                return (
-                  <div
-                    key={hhmm}
-                    onClick={() => {
-                      if (slotAppts.length === 0) openNewAppointmentModal(selectedISO, hhmm);
-                    }}
-                    className="flex min-h-12 cursor-pointer items-start gap-3 px-3.5 py-2 transition hover:bg-zinc-50"
+        {view === 'dia' && (() => {
+          const dayBlocks = blockedByDate.get(selectedISO) ?? [];
+          const fullDayBlock = dayBlocks.find((b) => !b.start_time || !b.end_time);
+          const partialBlocks = dayBlocks.filter((b) => b.start_time && b.end_time);
+          return (
+            <div className="mx-auto max-w-2xl p-4">
+              {fullDayBlock && (
+                <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-dashed border-red-300 bg-red-50/50 p-3 text-xs font-semibold text-red-800">
+                  <span>
+                    Este dia está bloqueado por inteiro{fullDayBlock.reason ? ` (${fullDayBlock.reason})` : ''}.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveBlock(fullDayBlock.id)}
+                    className="shrink-0 rounded-lg bg-white px-2.5 py-1 text-zinc-800 shadow-2xs hover:bg-zinc-50"
                   >
-                    <span className="w-14 shrink-0 pt-1 font-mono text-xs font-semibold text-zinc-400">
-                      {hhmm}
-                    </span>
-                    <div className="flex-1 space-y-1.5">
-                      {slotAppts.length === 0 ? (
-                        <span className="inline-block pt-1 text-xs text-zinc-300 hover:text-red-700">
-                          + Horário livre (clique para agendar)
-                        </span>
-                      ) : (
-                        slotAppts.map((a) => (
-                          <div
-                            key={a.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openAppointmentDetails(a);
-                            }}
-                            className={`rounded-xl p-3 text-xs ${statusPillClasses(a.status)}`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold">
-                                {a.start_time.slice(0, 5)} – {a.end_time.slice(0, 5)} · {a.client_name}
-                              </span>
-                              <span className="rounded-full bg-black/20 px-2 py-0.5 text-[10px] font-semibold uppercase">
-                                {a.status}
-                              </span>
+                    Desbloquear dia
+                  </button>
+                </div>
+              )}
+
+              {partialBlocks.length > 0 && (
+                <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-red-200 bg-red-50/40 p-2.5 text-xs">
+                  <span className="font-semibold text-red-800">Horários bloqueados:</span>
+                  {partialBlocks.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => void handleRemoveBlock(b.id)}
+                      className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 font-semibold text-red-800 shadow-2xs hover:bg-red-100"
+                      title="Clique para desbloquear este horário"
+                    >
+                      {b.start_time}–{b.end_time}
+                      {b.reason ? ` · ${b.reason}` : ''} ×
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200">
+                {timeRows.map((hhmm) => {
+                  const rowMin = toMinutes(hhmm);
+                  const slotAppts = (appointmentsByDate.get(selectedISO) ?? []).filter(
+                    (a) => a.start_time.slice(0, 5) === hhmm
+                  );
+                  const coveringBlock = partialBlocks.find(
+                    (b) => b.start_time && b.end_time && rowMin >= toMinutes(b.start_time) && rowMin < toMinutes(b.end_time)
+                  );
+                  return (
+                    <div
+                      key={hhmm}
+                      onClick={() => {
+                        if (slotAppts.length === 0) {
+                          if (coveringBlock) {
+                            openBlockModal(selectedISO, coveringBlock.start_time ?? hhmm);
+                          } else {
+                            openNewAppointmentModal(selectedISO, hhmm, true);
+                          }
+                        }
+                      }}
+                      className={`flex min-h-12 cursor-pointer items-start gap-3 px-3.5 py-2 transition ${
+                        coveringBlock ? 'bg-red-50/40 hover:bg-red-50' : 'hover:bg-zinc-50'
+                      }`}
+                    >
+                      <span className="w-14 shrink-0 pt-1 font-mono text-xs font-semibold text-zinc-400">
+                        {hhmm}
+                      </span>
+                      <div className="flex-1 space-y-1.5">
+                        {slotAppts.length > 0 ? (
+                          slotAppts.map((a) => (
+                            <div
+                              key={a.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openAppointmentDetails(a);
+                              }}
+                              className={`rounded-xl p-3 text-xs ${statusPillClasses(a.status)}`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-bold">
+                                  {a.start_time.slice(0, 5)} – {a.end_time.slice(0, 5)} · {a.client_name}
+                                </span>
+                                <span className="rounded-full bg-black/20 px-2 py-0.5 text-[10px] font-semibold uppercase">
+                                  {a.status}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 opacity-90">
+                                {a.items?.map((i) => i.subservice_name).join(', ')} · {formatCurrencyBRL(a.total_cents)}
+                                {a.notes ? ` · ${a.notes}` : ''}
+                              </p>
                             </div>
-                            <p className="mt-0.5 opacity-90">
-                              {a.items?.map((i) => i.subservice_name).join(', ')} · {formatCurrencyBRL(a.total_cents)}
-                              {a.notes ? ` · ${a.notes}` : ''}
-                            </p>
+                          ))
+                        ) : coveringBlock ? (
+                          <div className="flex items-center justify-between rounded-lg border border-dashed border-red-200 bg-white/80 px-2.5 py-1.5 text-xs font-semibold text-red-800">
+                            <span className="flex items-center gap-1.5">
+                              <CalendarOff className="h-3.5 w-3.5" />
+                              Bloqueado ({coveringBlock.start_time}–{coveringBlock.end_time})
+                              {coveringBlock.reason ? ` · ${coveringBlock.reason}` : ''}
+                            </span>
+                            <span className="text-[11px] font-normal text-red-600">Gerenciar</span>
                           </div>
-                        ))
-                      )}
+                        ) : (
+                          <span className="inline-block pt-1 text-xs text-zinc-300 hover:text-red-700">
+                            + Horário livre (clique para agendar ou bloquear)
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* MODAL 1: DETALHES DO AGENDAMENTO (Ao clicar em um agendamento no calendário) */}
       {selectedAppt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4">
+          <div className="max-h-[90dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl sm:p-6">
             <div className="flex items-start justify-between">
               <div>
                 <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 text-[11px] font-bold uppercase text-zinc-700">
@@ -980,15 +1185,39 @@ export default function AgendaPage() {
         </div>
       )}
 
-      {/* MODAL 2: NOVO AGENDAMENTO (Igual ao modal da versão antiga, com opção + Nova Cliente embutida) */}
+      {/* MODAL 2: NOVO AGENDAMENTO / BLOQUEAR DIA OU HORÁRIO / CADASTRAR NOVA CLIENTE */}
       {newModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <form
-            onSubmit={handleCreateAppointment}
-            className="w-full max-w-lg space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-zinc-950">Novo Agendamento</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4">
+          <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl sm:p-6">
+            <div className="mb-4 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {modalMode === 'new_client' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErr(null);
+                      setModalMode('appointment');
+                    }}
+                    className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800"
+                    title="Voltar para agendamento"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                  </button>
+                )}
+                <h3 className="flex items-center gap-2 text-lg font-bold text-zinc-950">
+                  {modalMode === 'new_client' && (
+                    <>
+                      <UserPlus className="h-5 w-5 text-red-700" /> Cadastrar Nova Cliente
+                    </>
+                  )}
+                  {modalMode === 'appointment' && 'Novo Agendamento'}
+                  {modalMode === 'block' && (
+                    <>
+                      <CalendarOff className="h-5 w-5 text-red-700" /> Bloquear Agenda
+                    </>
+                  )}
+                </h3>
+              </div>
               <button
                 type="button"
                 onClick={() => setNewModalOpen(false)}
@@ -998,155 +1227,361 @@ export default function AgendaPage() {
               </button>
             </div>
 
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label className="text-xs font-semibold text-zinc-700">Cliente</label>
+            {modalMode !== 'new_client' && (
+              <div className="mb-4 grid grid-cols-2 rounded-xl bg-zinc-100 p-1 text-xs font-semibold">
                 <button
                   type="button"
-                  onClick={() => setInlineNewClient((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 hover:underline"
+                  onClick={() => {
+                    setErr(null);
+                    setModalMode('appointment');
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition ${
+                    modalMode === 'appointment'
+                      ? 'bg-white text-zinc-950 shadow-2xs'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
                 >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  {inlineNewClient ? 'Selecionar cliente existente' : '+ Nova Cliente'}
+                  <Plus className="h-3.5 w-3.5 text-red-700" /> Agendar Cliente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBlockErr(null);
+                    setBlockDateInput(formDate);
+                    setBlockStartTime(formStartTime);
+                    setBlockEndTime(toHHMM(Math.min(23 * 60 + 30, toMinutes(formStartTime) + 60)));
+                    setModalMode('block');
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition ${
+                    modalMode === 'block'
+                      ? 'bg-white text-zinc-950 shadow-2xs'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  <CalendarOff className="h-3.5 w-3.5 text-red-700" /> Bloquear Dia / Horário
                 </button>
               </div>
+            )}
 
-              {inlineNewClient ? (
-                <div className="grid gap-2 sm:grid-cols-2">
+            {/* SUB-TELA A: CADASTRAR NOVA CLIENTE */}
+            {modalMode === 'new_client' && (
+              <form onSubmit={handleCreateNewClientOnly} className="space-y-4">
+                <p className="text-xs text-zinc-600">
+                  Cadastre a nova cliente abaixo. Assim que salvar, ela já ficará selecionada automaticamente para o agendamento.
+                </p>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">Nome completo</label>
                   <input
                     required
-                    placeholder="Nome da nova cliente"
+                    autoFocus
+                    placeholder="Ex: Ana Paula Silva"
                     value={newClientName}
                     onChange={(e) => setNewClientName(e.target.value)}
-                    className="rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                  />
-                  <input
-                    required
-                    placeholder="WhatsApp com DDD"
-                    value={newClientWhatsapp}
-                    onChange={(e) => setNewClientWhatsapp(e.target.value)}
-                    className="rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2.5 text-sm"
                   />
                 </div>
-              ) : (
-                <select
-                  required
-                  value={clientId}
-                  onChange={(e) => setClientId(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                >
-                  <option value="">Selecione uma cliente...</option>
-                  {workspace.clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.whatsapp})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-zinc-700">Procedimento</label>
-                <select
-                  required
-                  value={subserviceId || workspace.subservices[0]?.id || ''}
-                  onChange={(e) => setSubserviceId(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                >
-                  {workspace.subservices.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.duration_minutes}min · {formatCurrencyBRL(s.promo_price_cents ?? s.price_cents)})
-                    </option>
-                  ))}
-                </select>
-              </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">WhatsApp (com DDD)</label>
+                  <input
+                    required
+                    type="tel"
+                    placeholder="Ex: (11) 99999-8888"
+                    value={newClientWhatsapp}
+                    onChange={(e) => setNewClientWhatsapp(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2.5 text-sm"
+                  />
+                </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-zinc-700">Profissional</label>
-                <select
-                  value={colabId}
-                  onChange={(e) => setColabId(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                >
-                  <option value="">{workspace.studio.owner_name} (Principal)</option>
-                  {workspace.collaborators.map((col) => (
-                    <option key={col.id} value={col.id}>
-                      {col.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">
+                    Data de nascimento (opcional)
+                  </label>
+                  <input
+                    type="date"
+                    value={newClientBirthDate}
+                    onChange={(e) => setNewClientBirthDate(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2.5 text-sm"
+                  />
+                </div>
 
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-zinc-700">Data</label>
-                <input
-                  type="date"
-                  required
-                  value={formDate}
-                  onChange={(e) => setFormDate(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-zinc-700">Horário Início</label>
-                <input
-                  type="time"
-                  required
-                  value={formStartTime}
-                  onChange={(e) => setFormStartTime(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-zinc-700">Horário Fim (automático)</label>
-                <input
-                  type="time"
-                  disabled
-                  value={calculatedEndTime}
-                  className="w-full rounded-xl border border-zinc-200 bg-zinc-100 px-3 py-2 text-sm text-zinc-600"
-                />
-              </div>
-            </div>
+                {err && <p className="rounded-xl bg-red-50 p-2.5 text-xs text-red-700">{err}</p>}
 
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-zinc-700">Observações (opcional)</label>
-              <input
-                placeholder="Ex: Sinal pago via Pix, preferência por curvatura D..."
-                value={formNotes}
-                onChange={(e) => setFormNotes(e.target.value)}
-                className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-              />
-            </div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErr(null);
+                      setModalMode('appointment');
+                    }}
+                    className="rounded-xl border border-zinc-200 px-4 py-2.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                  >
+                    Voltar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="rounded-xl bg-red-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                  >
+                    {saving ? 'Cadastrando...' : 'Salvar Cliente e Continuar'}
+                  </button>
+                </div>
+              </form>
+            )}
 
-            {err && <p className="rounded-xl bg-red-50 p-2.5 text-xs text-red-700">{err}</p>}
+            {/* SUB-TELA B: AGENDAR CLIENTE */}
+            {modalMode === 'appointment' && (
+              <form onSubmit={handleCreateAppointment} className="space-y-4">
+                {modalNotice && (
+                  <p className="rounded-xl border border-emerald-200 bg-emerald-50 p-2.5 text-xs font-medium text-emerald-800">
+                    {modalNotice}
+                  </p>
+                )}
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setNewModalOpen(false)}
-                className="rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="rounded-xl bg-red-700 px-5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
-              >
-                {saving ? 'Salvando...' : 'Confirmar Agendamento'}
-              </button>
-            </div>
-          </form>
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-zinc-700">Cliente</label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErr(null);
+                        setModalNotice(null);
+                        setModalMode('new_client');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" /> + Cadastrar Nova Cliente
+                    </button>
+                  </div>
+
+                  <select
+                    required
+                    value={clientId}
+                    onChange={(e) => setClientId(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                  >
+                    <option value="">Selecione uma cliente...</option>
+                    {workspace.clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.whatsapp})
+                      </option>
+                    ))}
+                  </select>
+                  {workspace.clients.length === 0 && (
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Nenhuma cliente cadastrada ainda. Toque em <strong>+ Cadastrar Nova Cliente</strong> acima.
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Procedimento</label>
+                    <select
+                      required
+                      value={subserviceId || workspace.subservices[0]?.id || ''}
+                      onChange={(e) => setSubserviceId(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    >
+                      {workspace.subservices.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.duration_minutes}min · {formatCurrencyBRL(s.promo_price_cents ?? s.price_cents)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Profissional</label>
+                    <select
+                      value={colabId}
+                      onChange={(e) => setColabId(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    >
+                      <option value="">{workspace.studio.owner_name} (Principal)</option>
+                      {workspace.collaborators.map((col) => (
+                        <option key={col.id} value={col.id}>
+                          {col.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Data</label>
+                    <input
+                      type="date"
+                      required
+                      value={formDate}
+                      onChange={(e) => setFormDate(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Horário Início</label>
+                    <input
+                      type="time"
+                      required
+                      value={formStartTime}
+                      onChange={(e) => setFormStartTime(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Horário Fim (automático)</label>
+                    <input
+                      type="time"
+                      disabled
+                      value={calculatedEndTime}
+                      className="w-full rounded-xl border border-zinc-200 bg-zinc-100 px-3 py-2 text-sm text-zinc-600"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">Observações (opcional)</label>
+                  <input
+                    placeholder="Ex: Sinal pago via Pix, preferência por curvatura D..."
+                    value={formNotes}
+                    onChange={(e) => setFormNotes(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                {err && <p className="rounded-xl bg-red-50 p-2.5 text-xs text-red-700">{err}</p>}
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewModalOpen(false)}
+                    className="rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="rounded-xl bg-red-700 px-5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                  >
+                    {saving ? 'Salvando...' : 'Confirmar Agendamento'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* SUB-TELA C: BLOQUEAR DIA OU HORÁRIO (direto do modal de agendamento) */}
+            {modalMode === 'block' && (
+              <form onSubmit={(e) => void handleAddBlock(e, true)} className="space-y-4">
+                <p className="text-xs text-zinc-600">
+                  Bloqueie o dia inteiro ou uma faixa específica de horários. Esses horários deixam de aparecer no seu link de agendamento online.
+                </p>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBlockScope('full_day')}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                      blockScope === 'full_day'
+                        ? 'border-red-700 bg-red-50 text-red-800'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    Dia inteiro
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBlockScope('hours')}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                      blockScope === 'hours'
+                        ? 'border-red-700 bg-red-50 text-red-800'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    Horário específico
+                  </button>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">Data</label>
+                  <input
+                    type="date"
+                    required
+                    value={blockDateInput}
+                    onChange={(e) => setBlockDateInput(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                {blockScope === 'hours' && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-zinc-700">Das (início)</label>
+                      <input
+                        type="time"
+                        required
+                        value={blockStartTime}
+                        onChange={(e) => setBlockStartTime(e.target.value)}
+                        className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-zinc-700">Até (fim)</label>
+                      <input
+                        type="time"
+                        required
+                        value={blockEndTime}
+                        onChange={(e) => setBlockEndTime(e.target.value)}
+                        className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-zinc-700">Motivo (opcional)</label>
+                  <input
+                    placeholder="Ex: Consulta médica, curso, folga..."
+                    value={blockReason}
+                    onChange={(e) => setBlockReason(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                {blockErr && <p className="rounded-xl bg-red-50 p-2.5 text-xs text-red-700">{blockErr}</p>}
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewModalOpen(false)}
+                    className="rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingBlock}
+                    className="rounded-xl bg-red-700 px-5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                  >
+                    {savingBlock
+                      ? 'Salvando...'
+                      : blockScope === 'hours'
+                        ? 'Bloquear horário'
+                        : 'Bloquear dia inteiro'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
 
-      {/* MODAL 3: BLOQUEAR AGENDA (Folgas e Feriados) */}
+      {/* MODAL 3: BLOQUEAR AGENDA (Dia inteiro ou Horários específicos) */}
       {blockModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4">
+          <div className="max-h-[90dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl sm:p-6">
             <div className="flex items-center justify-between">
               <h3 className="flex items-center gap-2 text-lg font-bold text-zinc-950">
                 <CalendarOff className="h-5 w-5 text-red-700" /> Bloquear Agenda
@@ -1161,38 +1596,121 @@ export default function AgendaPage() {
             </div>
 
             <p className="text-xs text-zinc-600">
-              Dias bloqueados não aparecem como disponíveis no link de agendamento online das clientes.
+              Dias e horários bloqueados não aparecem como disponíveis no link de agendamento online das clientes.
             </p>
 
-            <div className="flex gap-2">
-              <input
-                type="date"
-                value={blockDateInput}
-                onChange={(e) => setBlockDateInput(e.target.value)}
-                className="flex-1 rounded-xl border border-zinc-200 px-3 py-2 text-sm"
-              />
-              <button
-                type="button"
-                onClick={() => void handleToggleBlock(blockDateInput)}
-                className="rounded-xl bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800"
-              >
-                {workspace.blockedDates.includes(blockDateInput) ? 'Desbloquear' : 'Bloquear dia'}
-              </button>
-            </div>
+            <form onSubmit={(e) => void handleAddBlock(e, false)} className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBlockScope('full_day')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    blockScope === 'full_day'
+                      ? 'border-red-700 bg-red-50 text-red-800'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                  }`}
+                >
+                  Dia inteiro
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBlockScope('hours')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    blockScope === 'hours'
+                      ? 'border-red-700 bg-red-50 text-red-800'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                  }`}
+                >
+                  Horário específico
+                </button>
+              </div>
 
-            {workspace.blockedDates.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-xs font-bold text-zinc-700">Dias bloqueados atualmente:</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {workspace.blockedDates.map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => void handleToggleBlock(d)}
-                      className="rounded-full bg-red-50 px-3 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-zinc-700">Data</label>
+                <input
+                  type="date"
+                  required
+                  value={blockDateInput}
+                  onChange={(e) => setBlockDateInput(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                />
+              </div>
+
+              {blockScope === 'hours' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Das (início)</label>
+                    <input
+                      type="time"
+                      required
+                      value={blockStartTime}
+                      onChange={(e) => setBlockStartTime(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-700">Até (fim)</label>
+                    <input
+                      type="time"
+                      required
+                      value={blockEndTime}
+                      onChange={(e) => setBlockEndTime(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-zinc-700">Motivo (opcional)</label>
+                <input
+                  placeholder="Ex: Almoço estendido, consulta, compromisso..."
+                  value={blockReason}
+                  onChange={(e) => setBlockReason(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm"
+                />
+              </div>
+
+              {blockErr && <p className="rounded-xl bg-red-50 p-2.5 text-xs text-red-700">{blockErr}</p>}
+
+              <button
+                type="submit"
+                disabled={savingBlock}
+                className="w-full rounded-xl bg-red-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+              >
+                {savingBlock
+                  ? 'Salvando...'
+                  : blockScope === 'hours'
+                    ? 'Bloquear horário'
+                    : 'Bloquear dia inteiro'}
+              </button>
+            </form>
+
+            {workspace.blockedPeriods.length > 0 && (
+              <div className="space-y-2 border-t border-zinc-100 pt-3">
+                <p className="text-xs font-bold text-zinc-700">Bloqueios ativos:</p>
+                <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                  {workspace.blockedPeriods.map((b) => (
+                    <div
+                      key={b.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-red-100 bg-red-50/70 px-3 py-2 text-xs"
                     >
-                      {formatBR(d)} ×
-                    </button>
+                      <div className="min-w-0">
+                        <p className="font-semibold text-red-900">
+                          {formatBR(b.blocked_date)} ·{' '}
+                          {b.start_time && b.end_time ? `${b.start_time} às ${b.end_time}` : 'Dia inteiro'}
+                        </p>
+                        {b.reason && <p className="truncate text-[11px] text-red-700/80">{b.reason}</p>}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveBlock(b.id)}
+                        className="shrink-0 rounded-lg p-1.5 text-red-700 hover:bg-red-100"
+                        title="Remover bloqueio"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -1203,8 +1721,8 @@ export default function AgendaPage() {
 
       {/* MODAL 4: HORÁRIOS LIVRES PARA COMPARTILHAR */}
       {freeSlotsModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4">
+          <div className="max-h-[90dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl sm:p-6">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold text-zinc-950">Horários Livres ({formatBR(selectedISO)})</h3>
               <button

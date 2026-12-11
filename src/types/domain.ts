@@ -149,6 +149,14 @@ export interface WorkingHour {
   break_end: string | null;
 }
 
+export interface BlockedPeriod {
+  id: string;
+  blocked_date: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  reason?: string | null;
+}
+
 export interface Appointment {
   id: string;
   studio_id: string;
